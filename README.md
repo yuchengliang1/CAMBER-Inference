@@ -6,7 +6,28 @@ Minimal forward-classification implementation of CAMBER for paired EEG and MEG.
 - `predict.py`: load a checkpoint and classify supplied epochs.
 - `weights/sub01` through `weights/sub12`: five participant-specific checkpoints each (`fold_0.pt` through `fold_4.pt`).
 
-Each checkpoint contains all weights, channel scales, calibration buffers and expected channel names. No separate projection dictionary or calibration file is required. The spatial filters are two ordinary linear layers, each mapping 64 channels to 24 components. Their supplied weights were transferred from the archived main configuration, not newly learned by this export. All parameters are frozen at inference.
+Each checkpoint contains all weights, channel scales, calibration buffers and expected channel names. No separate projection dictionary or calibration file is required. Each branch or aggregation role has its own linear spatial filters and window log-variance extractor. There is no shared 24-coordinate feature tensor followed by role-index selection in the forward pass. All parameters are frozen at inference.
+
+The supplied spatial weights were transferred from the archived fixed projections, not newly learned by this export. The original feature-to-role relationships are preserved in the dedicated module weights and connections. This restructuring does not learn new spatial filters or discover a new role assignment.
+
+## Branch-local feature extraction
+
+After channel scaling and shared mu/beta frequency filtering, each modality has band signals of shape `(N, 2, 64, 1000)`. Dedicated spatial layers act directly on these signals. Each filtered output is divided into eight 125-sample windows; variance, a `1e-6` floor, and the natural logarithm yield `(N, 8, 2, K)` features. EEG and MEG have separate weights throughout.
+
+| Module | Spatial filters per modality | Output per modality | Use |
+| --- | --- | --- | --- |
+| Direct | Separate `64 -> 2` layers for mu and beta | `(N, 8, 4)` after flattening bands | Modality-specific encoder |
+| Interaction | Separate `64 -> 2` layers for mu and beta | `(N, 8, 4)` | Product/difference experts |
+| EEG-to-MEG | Separate `64 -> 1` layers for mu and beta | `(N, 8, 2)` | Directional pair construction |
+| MEG-to-EEG | Separate `64 -> 1` layers for mu and beta | `(N, 8, 2)` | Reverse directional pair construction |
+| Anchor | One `64 -> 3` layer shared across bands | `(N, 8, 2, 3)` | Pool windows, concatenate bands and modalities into 12 inputs |
+| Controller | One `64 -> 3` layer shared across bands | `(N, 8, 2, 3)` | Band averaging and controller-state construction |
+| Branch marker | One `64 -> 4` layer shared across bands | `(N, 8, 2, 4)` | Branch weighting |
+| Route marker | One `64 -> 2` layer shared across bands | `(N, 8, 2, 2)` | Anchor/structured probability mixture |
+
+These modules deliver named features directly to their consumers. Frequency-band selection, window pooling and the existing controller calculations remain explicit. Checkpoint format `camber_inference_v2` stores the dedicated filters; update code and weights together when moving from v1.
+
+Equivalence was checked on all 60 checkpoints and 1,800 held-out trials: all predicted classes matched v1 (1,375 correct; 76.39%). The largest absolute class-probability difference from v1 was `1.05e-6` (rounded up), consistent with floating-point operation differences. This is a forward-equivalence check, not a new training experiment.
 
 ## Input and output
 
