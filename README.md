@@ -21,29 +21,37 @@ After channel scaling and shared mu/beta frequency filtering, each modality has 
 | EEG-to-MEG | Separate `64 -> 1` layers for mu and beta | `(N, 8, 2)` | Directional pair construction |
 | MEG-to-EEG | Separate `64 -> 1` layers for mu and beta | `(N, 8, 2)` | Reverse directional pair construction |
 | Anchor | One `64 -> 3` layer shared across bands | `(N, 8, 2, 3)` | Pool windows, concatenate bands and modalities into 12 inputs |
-| Controller | One `64 -> 3` layer shared across bands | `(N, 8, 2, 3)` | Band averaging and controller-state construction |
+| Controller | One `64 -> 3` layer shared across bands | `(N, 8, 2, 3)` | Band averaging and concatenation for the unified gate |
 | Branch marker | One `64 -> 4` layer shared across bands | `(N, 8, 2, 4)` | Branch weighting |
 | Route marker | One `64 -> 2` layer shared across bands | `(N, 8, 2, 2)` | Anchor/structured probability mixture |
 
-These modules deliver named features directly to their consumers. Frequency-band selection and window pooling remain explicit. Checkpoint format `camber_inference_v3` stores the dedicated filters and parameterized controller connections; update code and weights together when moving from v1 or v2. Older checkpoint formats are rejected rather than silently using incomplete state.
+These modules deliver named features directly to their consumers. Frequency-band selection and window pooling remain explicit. Checkpoint format `camber_inference_v4` stores the dedicated filters and unified expert/temporal gate; update code and weights together when moving from an earlier version. Older checkpoint formats are rejected rather than silently using incomplete state.
 
-Equivalence was checked on all 60 checkpoints and 1,800 held-out trials: all predicted classes matched v1 (1,375 correct; 76.39%). The largest absolute class-probability difference from v1 was `1.05e-6` (rounded up), consistent with floating-point operation differences. This is a forward-equivalence check, not a new training experiment.
+## Unified expert and temporal gate
 
-## Parameterized controller connections
+`ExpertTemporalGate` receives the concatenated, band-averaged EEG and MEG control features `(N, 8, 6)` and returns expert weights `(N, 8, 2)` and temporal weights `(N, 8, 4)`:
 
-The controller concatenates the band-averaged EEG and MEG features into `(N, 8, 6)`. Three bias-free linear layers replace the explicit coordinate selections and support sums in v2:
+```text
+control -> Linear(6, 9) -> reshape into 3 groups of 3 -> group softmax
+        -> Linear(9, 6, bias=False) -> clamp -> log -> support scaling
+control -> Linear(6, 6) -> tanh -> residual scaling
+                            sum both paths
+                split into 2 expert + 4 temporal logits
+              expert softmax / softmax over the 8 windows
+```
 
-| Layer | Mapping | Output |
-| --- | --- | --- |
-| `controller_state_projection` | `6 -> 3` | Three controller-state coordinates per window |
-| `expert_support_projection` | `9 -> 2` | Product and difference supports |
-| `temporal_support_projection` | `9 -> 4` | Temporal supports for the four representation branches |
+The module has no explicit controller-state selection, Gaussian-kernel calculation or controller-center/scale buffers. The former calibration and state mapping are absorbed into the affine layer. For a state coordinate `s`, centers `c_k` and a shared scale `d`, the identity is:
 
-The nine inputs to the support layers are the flattened low/middle/high memberships of the three controller-state coordinates. Gaussian memberships, fitted calibration, log-support terms, bounded residual networks and softmax normalization are retained. Branch aggregation and Anchor mixing are unchanged.
+```text
+softmax_k(-(s - c_k)^2 / (2 d^2))
+  = softmax_k((c_k / d^2) s - c_k^2 / (2 d^2)).
+```
 
-For controller input `[e1, e2, e3, m1, m2, m3]`, the supplied state-projection weights produce `[m1, e2, (e3 + m3)/2]`. The supplied support-projection weights reproduce the previous membership selections and sums. These mappings are stored in each checkpoint instead of expressed as coordinate-index operations in the forward method. They encode the existing design; this conversion does not learn or remove the original modality-to-control assignments. No training is performed, and all weights remain frozen during inference.
+The common squared-input term cancels within each group. Conversion subtracts the middle-center affine logit from all three logits, which also leaves softmax unchanged and reduces coefficient magnitudes. The original scale floor is applied during conversion. The previous state projection is composed into the affine weights, and both residual layers are combined into a single `6 -> 6` layer. Support and residual scales are checkpoint buffers.
 
-The v3 conversion was checked against v2 on all 60 checkpoints and 1,800 held-out trials on CPU: maximum absolute probability difference `0.0`, zero changed predictions, and unchanged accuracy of 1,375/1,800 (76.39%). All three projected intermediate outputs also matched exactly on these trials. Additional checks on the first checkpoint used batch sizes 1, 7 and 30, input amplitude factors 0.1, 1 and 10, and arbitrary finite six-dimensional controller inputs. All original checkpoint tensors were preserved; only the three connection matrices were added. Exact bitwise agreement on other hardware is not implied by these CPU checks.
+The checkpoint parameters are algebraically converted from the previous fitted state, not newly trained. Original modality-to-control relationships remain encoded in those parameters. Log-support, its numerical floor, tanh residuals and normalization retain their previous mathematical roles. Spatial extractors, representation branches, branch aggregation and Anchor mixing are unchanged. This is an inference refactor, not a new training experiment.
+
+CPU verification covered all 60 checkpoints and 1,800 held-out trials. All predicted classes matched v3 and the archived predictions (1,375 correct; 76.39%). The maximum absolute probability difference was `8.65e-7` versus v3 and `1.32e-6` versus the archive (both rounded up). Expert and temporal weights differed by at most `1.79e-7` on these trials. Additional checks on the first checkpoint covered batch sizes 1, 7 and 30, input amplitude factors 0.1, 1 and 10, and random control features. Floating-point operation order changes, so mathematical equivalence does not imply bitwise-identical probabilities or guarantees for arbitrary extreme inputs and other hardware.
 
 ## Input and output
 

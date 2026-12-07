@@ -6,10 +6,8 @@ import torch
 from torch import nn
 
 EPS = 1e-8
-KAPPA_ALPHA = 1.75
 KAPPA_G = 2.25
 KAPPA_LAMBDA = 2.25
-DELTA_W = 0.15
 DELTA = 0.12
 EPSILON_LAMBDA = 0.02
 
@@ -84,6 +82,32 @@ def _encoder(inputs, outputs):
     return nn.Sequential(nn.Linear(inputs, outputs), nn.Tanh())
 
 
+class ExpertTemporalGate(nn.Module):
+    """Six paired control features -> expert and temporal weights.
+
+    Checkpoint affine parameters absorb the previous state selection and
+    Gaussian calibration. The three groups are normalized independently.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.membership_logits = nn.Linear(6, 9)
+        self.support_projection = nn.Linear(9, 6, bias=False)
+        self.residual = nn.Linear(6, 6)
+        self.register_buffer("support_scale", torch.ones(6))
+        self.register_buffer("residual_scale", torch.ones(6))
+
+    def forward(self, control):
+        grouped = self.membership_logits(control).unflatten(-1, (3, 3))
+        membership = torch.softmax(grouped, dim=-1).flatten(-2)
+        support = self.support_projection(membership).clamp_min(EPS)
+        logits = (self.support_scale * support.log()
+                  + self.residual_scale * torch.tanh(self.residual(control)))
+        expert_logits, temporal_logits = logits.split((2, 4), dim=-1)
+        return (torch.softmax(expert_logits, dim=-1),
+                torch.softmax(temporal_logits.transpose(1, 2), dim=-1).transpose(1, 2))
+
+
 class CAMBER(nn.Module):
     """Accept paired float32 (N, 64, 1000) epochs; return (N, 3) probabilities.
 
@@ -100,10 +124,7 @@ class CAMBER(nn.Module):
         self.meg_to_eeg_features = PairedSpatialFeatures(1)
         self.anchor_features = PairedSpatialFeatures(3, shared_bands=True)
         self.controller_features = PairedSpatialFeatures(3, shared_bands=True)
-        # The archived controller connections are stored as checkpoint weights.
-        self.controller_state_projection = nn.Linear(6, 3, bias=False)
-        self.expert_support_projection = nn.Linear(9, 2, bias=False)
-        self.temporal_support_projection = nn.Linear(9, 4, bias=False)
+        self.expert_temporal_gate = ExpertTemporalGate()
         self.branch_marker_features = PairedSpatialFeatures(4, shared_bands=True)
         self.route_marker_features = PairedSpatialFeatures(2, shared_bands=True)
         self.eeg_direct_encoder = _encoder(4, 16)
@@ -113,11 +134,9 @@ class CAMBER(nn.Module):
         self.product_expert = _encoder(8, 8)
         self.difference_expert = _encoder(8, 8)
         self.pair_projection = _encoder(16, 16)
-        self.expert_selector_residual = nn.Linear(3, 2)
         self.path_eeg_to_meg = _encoder(8, 16)
         self.path_meg_to_eeg = _encoder(8, 16)
         self.fusion_projection = _encoder(32, 16)
-        self.temporal_controller_residual = nn.Linear(3, 4)
         self.branch_marker_residual = nn.Linear(4, 4)
         self.eeg_head = _Head()
         self.meg_head = _Head()
@@ -127,8 +146,6 @@ class CAMBER(nn.Module):
         self.anchor_mix_residual = nn.Sequential(nn.Linear(2, 8), nn.Tanh(), nn.Linear(8, 1))
         self.register_buffer("eeg_scale", torch.ones(64))
         self.register_buffer("meg_scale", torch.ones(64))
-        self.register_buffer("controller_centers", torch.zeros(3, 3))
-        self.register_buffer("controller_scales", torch.ones(3))
         self.register_buffer("anchor_route_center", torch.tensor(0.0))
         self.register_buffer("anchor_route_scale", torch.tensor(1.0))
         self._loaded = False
@@ -164,17 +181,7 @@ class CAMBER(nn.Module):
         m = self._bands(meg / self.meg_scale[None, :, None])
         ec, mc = self.controller_features(e, m)
         ec, mc = ec.mean(2), mc.mean(2)
-        state = self.controller_state_projection(torch.cat((ec, mc), dim=-1))
-        centers = self.controller_centers.view(1, 1, 3, 3)
-        scales = self.controller_scales.view(1, 1, 3, 1).clamp_min(.04)
-        membership = torch.softmax(-.5 * ((state.unsqueeze(-1) - centers) / scales).square(), -1)
-
-        flat_membership = membership.flatten(-2)
-        expert_logits = self.expert_support_projection(flat_membership)
-        expert_weights = torch.softmax(
-            expert_logits.clamp_min(EPS).log()
-            + DELTA_W * torch.tanh(self.expert_selector_residual(state)), -1,
-        )
+        expert_weights, temporal_weights = self.expert_temporal_gate(torch.cat((ec, mc), dim=-1))
         ep, mp = self.interaction_features(e, m)
         a = self.eeg_pair_encoder(ep.flatten(-2))
         b = self.meg_pair_encoder(mp.flatten(-2))
@@ -192,11 +199,8 @@ class CAMBER(nn.Module):
             self.meg_direct_encoder(md.flatten(-2)),
             paired, self.fusion_projection(torch.cat((e2m, m2e), -1)),
         )
-        support = self.temporal_support_projection(flat_membership)
-        temporal_logits = (KAPPA_ALPHA * support.clamp_min(EPS).log()
-                           + DELTA * torch.tanh(self.temporal_controller_residual(state)))
         # Retain the archived arithmetic order (weights * 8, followed by / 8).
-        temporal_weights = torch.softmax(temporal_logits.transpose(1, 2), -1).transpose(1, 2) * 8.
+        temporal_weights = temporal_weights * 8.
         summaries = [(token * temporal_weights[..., r, None]).sum(1) / 8.
                      for r, token in enumerate(tokens)]
         heads = (self.eeg_head, self.meg_head, self.pair_head, self.fusion_head)
@@ -226,8 +230,8 @@ class CAMBER(nn.Module):
 def load_model(checkpoint: str | Path, device="cpu") -> CAMBER:
     """Load the inference-only checkpoint without arbitrary pickle execution."""
     bundle = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    if bundle.get("format") != "camber_inference_v3":
-        raise ValueError("Expected a parameterized-gating CAMBER-Inference v3 checkpoint; update code and weights together.")
+    if bundle.get("format") != "camber_inference_v4":
+        raise ValueError("Expected a unified-gating CAMBER-Inference v4 checkpoint; update code and weights together.")
     model = CAMBER()
     model.load_state_dict(bundle["state_dict"], strict=True)
     for key, value in model.state_dict().items():
