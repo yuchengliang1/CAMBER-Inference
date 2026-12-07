@@ -25,9 +25,25 @@ After channel scaling and shared mu/beta frequency filtering, each modality has 
 | Branch marker | One `64 -> 4` layer shared across bands | `(N, 8, 2, 4)` | Branch weighting |
 | Route marker | One `64 -> 2` layer shared across bands | `(N, 8, 2, 2)` | Anchor/structured probability mixture |
 
-These modules deliver named features directly to their consumers. Frequency-band selection, window pooling and the existing controller calculations remain explicit. Checkpoint format `camber_inference_v2` stores the dedicated filters; update code and weights together when moving from v1.
+These modules deliver named features directly to their consumers. Frequency-band selection and window pooling remain explicit. Checkpoint format `camber_inference_v3` stores the dedicated filters and parameterized controller connections; update code and weights together when moving from v1 or v2. Older checkpoint formats are rejected rather than silently using incomplete state.
 
 Equivalence was checked on all 60 checkpoints and 1,800 held-out trials: all predicted classes matched v1 (1,375 correct; 76.39%). The largest absolute class-probability difference from v1 was `1.05e-6` (rounded up), consistent with floating-point operation differences. This is a forward-equivalence check, not a new training experiment.
+
+## Parameterized controller connections
+
+The controller concatenates the band-averaged EEG and MEG features into `(N, 8, 6)`. Three bias-free linear layers replace the explicit coordinate selections and support sums in v2:
+
+| Layer | Mapping | Output |
+| --- | --- | --- |
+| `controller_state_projection` | `6 -> 3` | Three controller-state coordinates per window |
+| `expert_support_projection` | `9 -> 2` | Product and difference supports |
+| `temporal_support_projection` | `9 -> 4` | Temporal supports for the four representation branches |
+
+The nine inputs to the support layers are the flattened low/middle/high memberships of the three controller-state coordinates. Gaussian memberships, fitted calibration, log-support terms, bounded residual networks and softmax normalization are retained. Branch aggregation and Anchor mixing are unchanged.
+
+For controller input `[e1, e2, e3, m1, m2, m3]`, the supplied state-projection weights produce `[m1, e2, (e3 + m3)/2]`. The supplied support-projection weights reproduce the previous membership selections and sums. These mappings are stored in each checkpoint instead of expressed as coordinate-index operations in the forward method. They encode the existing design; this conversion does not learn or remove the original modality-to-control assignments. No training is performed, and all weights remain frozen during inference.
+
+The v3 conversion was checked against v2 on all 60 checkpoints and 1,800 held-out trials on CPU: maximum absolute probability difference `0.0`, zero changed predictions, and unchanged accuracy of 1,375/1,800 (76.39%). All three projected intermediate outputs also matched exactly on these trials. Additional checks on the first checkpoint used batch sizes 1, 7 and 30, input amplitude factors 0.1, 1 and 10, and arbitrary finite six-dimensional controller inputs. All original checkpoint tensors were preserved; only the three connection matrices were added. Exact bitwise agreement on other hardware is not implied by these CPU checks.
 
 ## Input and output
 

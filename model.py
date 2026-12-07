@@ -100,6 +100,10 @@ class CAMBER(nn.Module):
         self.meg_to_eeg_features = PairedSpatialFeatures(1)
         self.anchor_features = PairedSpatialFeatures(3, shared_bands=True)
         self.controller_features = PairedSpatialFeatures(3, shared_bands=True)
+        # The archived controller connections are stored as checkpoint weights.
+        self.controller_state_projection = nn.Linear(6, 3, bias=False)
+        self.expert_support_projection = nn.Linear(9, 2, bias=False)
+        self.temporal_support_projection = nn.Linear(9, 4, bias=False)
         self.branch_marker_features = PairedSpatialFeatures(4, shared_bands=True)
         self.route_marker_features = PairedSpatialFeatures(2, shared_bands=True)
         self.eeg_direct_encoder = _encoder(4, 16)
@@ -160,12 +164,13 @@ class CAMBER(nn.Module):
         m = self._bands(meg / self.meg_scale[None, :, None])
         ec, mc = self.controller_features(e, m)
         ec, mc = ec.mean(2), mc.mean(2)
-        state = torch.stack((mc[..., 0], ec[..., 1], .5 * (ec[..., 2] + mc[..., 2])), -1)
+        state = self.controller_state_projection(torch.cat((ec, mc), dim=-1))
         centers = self.controller_centers.view(1, 1, 3, 3)
         scales = self.controller_scales.view(1, 1, 3, 1).clamp_min(.04)
         membership = torch.softmax(-.5 * ((state.unsqueeze(-1) - centers) / scales).square(), -1)
 
-        expert_logits = torch.stack((membership[..., 0, 2], membership[..., 0, 0]), -1)
+        flat_membership = membership.flatten(-2)
+        expert_logits = self.expert_support_projection(flat_membership)
         expert_weights = torch.softmax(
             expert_logits.clamp_min(EPS).log()
             + DELTA_W * torch.tanh(self.expert_selector_residual(state)), -1,
@@ -187,9 +192,7 @@ class CAMBER(nn.Module):
             self.meg_direct_encoder(md.flatten(-2)),
             paired, self.fusion_projection(torch.cat((e2m, m2e), -1)),
         )
-        support = torch.stack((membership[..., 1, 0], membership[..., 1, 2],
-                               membership[..., 0, 0] + membership[..., 0, 2],
-                               membership[..., 2, 0] + membership[..., 2, 2]), -1)
+        support = self.temporal_support_projection(flat_membership)
         temporal_logits = (KAPPA_ALPHA * support.clamp_min(EPS).log()
                            + DELTA * torch.tanh(self.temporal_controller_residual(state)))
         # Retain the archived arithmetic order (weights * 8, followed by / 8).
@@ -223,8 +226,8 @@ class CAMBER(nn.Module):
 def load_model(checkpoint: str | Path, device="cpu") -> CAMBER:
     """Load the inference-only checkpoint without arbitrary pickle execution."""
     bundle = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    if bundle.get("format") != "camber_inference_v2":
-        raise ValueError("Expected a branch-local CAMBER-Inference v2 checkpoint; update code and weights together.")
+    if bundle.get("format") != "camber_inference_v3":
+        raise ValueError("Expected a parameterized-gating CAMBER-Inference v3 checkpoint; update code and weights together.")
     model = CAMBER()
     model.load_state_dict(bundle["state_dict"], strict=True)
     for key, value in model.state_dict().items():
