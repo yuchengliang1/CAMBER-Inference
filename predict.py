@@ -9,7 +9,7 @@ from model import load_model
 
 
 def predict(checkpoint, eeg, meg, batch_size=30, device="cpu"):
-    """Return class probabilities. Input order must match checkpoint.channel_names."""
+    """Return class probabilities for paired EEG and MEG epochs."""
     if batch_size <= 0:
         raise ValueError("batch_size must be positive.")
     eeg, meg = np.asarray(eeg), np.asarray(meg)

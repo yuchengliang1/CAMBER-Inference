@@ -1,4 +1,4 @@
-"""CAMBER forward classifier. All fitted state is loaded from one checkpoint."""
+"""CAMBER network for paired EEG-MEG classification."""
 
 from pathlib import Path
 
@@ -83,11 +83,7 @@ def _encoder(inputs, outputs):
 
 
 class ExpertTemporalGate(nn.Module):
-    """Six paired control features -> expert and temporal weights.
-
-    Checkpoint affine parameters absorb the previous state selection and
-    Gaussian calibration. The three groups are normalized independently.
-    """
+    """Map six control features to expert and temporal attention."""
 
     def __init__(self):
         super().__init__()
@@ -109,11 +105,7 @@ class ExpertTemporalGate(nn.Module):
 
 
 class CAMBER(nn.Module):
-    """Accept paired float32 (N, 64, 1000) epochs; return (N, 3) probabilities.
-
-    Use load_model() to load every weight, channel scale and calibration buffer.
-    The input has already undergone acquisition-specific preprocessing.
-    """
+    """Map paired float32 (N, 64, 1000) epochs to (N, 3) probabilities."""
 
     def __init__(self):
         super().__init__()
@@ -199,7 +191,6 @@ class CAMBER(nn.Module):
             self.meg_direct_encoder(md.flatten(-2)),
             paired, self.fusion_projection(torch.cat((e2m, m2e), -1)),
         )
-        # Retain the archived arithmetic order (weights * 8, followed by / 8).
         temporal_weights = temporal_weights * 8.
         summaries = [(token * temporal_weights[..., r, None]).sum(1) / 8.
                      for r, token in enumerate(tokens)]
@@ -228,7 +219,7 @@ class CAMBER(nn.Module):
 
 
 def load_model(checkpoint: str | Path, device="cpu") -> CAMBER:
-    """Load the inference-only checkpoint without arbitrary pickle execution."""
+    """Load a model for inference."""
     bundle = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if bundle.get("format") != "camber_inference_v4":
         raise ValueError("Expected a unified-gating CAMBER-Inference v4 checkpoint; update code and weights together.")
