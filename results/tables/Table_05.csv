@@ -1,0 +1,10 @@
+﻿method,setting,accuracy_pct,delta_pp,low_pp,high_pp
+CAMBER,CAMBER,75.50,0.00,0.00,0.00
+lr006,Learning rate 0.006,74.17,-1.33,-2.56,-0.17
+lr018,Learning rate 0.018,76.39,0.89,-0.33,2.11
+epochs80,80 epochs,74.50,-1.00,-1.89,-0.11
+epochs160,160 epochs,75.06,-0.44,-1.17,0.33
+dropout015,Dropout 0.15,74.50,-1.00,-1.89,-0.06
+dropout030,Dropout 0.30,73.89,-1.61,-2.67,-0.67
+wd0003,Weight decay 0.0003,75.00,-0.50,-1.28,0.39
+wd003,Weight decay 0.03,75.28,-0.22,-0.89,0.50

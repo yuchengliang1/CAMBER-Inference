@@ -1,0 +1,10 @@
+﻿condition,accuracy_pct,decrease_pp,low_pp,high_pp,cross_entropy,Holm_p
+Unmodified prediction,75.50,0.00,0.00,0.00,0.8971,
+Selection-state reassignment,62.99,12.51,9.77,15.51,1.4455,0.0039
+Controller-state reassignment,69.30,6.20,4.83,7.54,1.1879,0.0039
+Branch-marker reassignment,64.24,11.26,8.78,13.95,1.3915,0.0039
+MEG paired-token permutation,73.08,2.42,1.58,3.18,1.0063,0.0059
+EEG paired-token permutation,73.99,1.51,0.56,2.42,0.9543,0.0283
+"Joint paired tokens, unaligned",73.46,2.04,1.30,2.69,0.9905,0.0059
+Selection and MEG paired tokens,62.94,12.56,9.82,15.58,1.4487,0.0039
+Joint realignment control,75.50,0.00,0.00,0.00,0.8971,1.0000
